@@ -1,13 +1,19 @@
 # 刷卡就餐和充值消费模块
+import logging
 from datetime import datetime
 from database import Database
 from recipe_manager import RecipeManager
+from inventory_manager import InventoryManager
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 class TransactionManager:
     def __init__(self):
         self.db = Database()
         self.recipe_manager = RecipeManager()
+        self.inventory_manager = InventoryManager()
 
     def add_user(self, username, password, name, role='user', phone=None, card_number=None, initial_balance=0):
         """
@@ -225,7 +231,7 @@ class TransactionManager:
             print("充值失败")
             return None
 
-    def swipe_card_consume(self, card_number, order_items, operator_id=None):
+    def swipe_card_consume(self, card_number, order_items, operator_id=None, deduct_inventory=True):
         """
         刷卡消费（就餐）
         
@@ -233,104 +239,271 @@ class TransactionManager:
             card_number: 卡号
             order_items: 订单明细，格式为 [{'recipe_id': 1, 'quantity': 2}, ...]
             operator_id: 操作人ID
+            deduct_inventory: 是否扣减库存（默认为True）
         
         返回:
             成功返回交易ID，失败返回None
         """
-        # 根据卡号获取用户
-        user = self.get_user_by_card(card_number)
-        if not user:
-            print(f"错误：找不到卡号为 '{card_number}' 的用户")
-            return None
-        
-        if user['status'] != 'active':
-            print(f"错误：用户账户已冻结，无法消费")
-            return None
-        
-        # 验证订单明细并计算总金额
-        if not order_items:
-            print("错误：订单明细不能为空")
-            return None
-        
-        total_amount = 0
-        valid_order_items = []
-        
-        for item in order_items:
-            recipe_id = item.get('recipe_id')
-            quantity = item.get('quantity', 1)
+        try:
+            logger.info(f"开始刷卡消费，卡号: {card_number}, 订单项数: {len(order_items)}")
             
-            if quantity <= 0:
-                print(f"警告：跳过无效的数量，菜谱ID: {recipe_id}")
-                continue
-            
-            # 获取菜谱信息
-            recipe = self.recipe_manager.get_recipe_by_id(recipe_id)
-            if not recipe or recipe['status'] != 'active':
-                print(f"错误：找不到ID为 {recipe_id} 的在售菜谱")
+            user = self.get_user_by_card(card_number)
+            if not user:
+                logger.error(f"找不到卡号为 '{card_number}' 的用户")
+                print(f"错误：找不到卡号为 '{card_number}' 的用户")
                 return None
             
-            item_total = recipe['price'] * quantity
-            total_amount += item_total
-            valid_order_items.append({
-                'recipe_id': recipe_id,
-                'recipe_name': recipe['name'],
-                'quantity': quantity,
-                'unit_price': recipe['price'],
-                'total_price': item_total
-            })
-        
-        if total_amount <= 0:
-            print("错误：订单金额必须大于0")
+            if user['status'] != 'active':
+                logger.error(f"用户账户已冻结，用户ID: {user['id']}")
+                print(f"错误：用户账户已冻结，无法消费")
+                return None
+            
+            if not order_items:
+                logger.warning("订单明细为空")
+                print("错误：订单明细不能为空")
+                return None
+            
+            total_amount = 0
+            valid_order_items = []
+            all_ingredients = []
+            
+            for item in order_items:
+                recipe_id = item.get('recipe_id')
+                quantity = item.get('quantity', 1)
+                
+                if quantity <= 0:
+                    logger.warning(f"跳过无效的数量，菜谱ID: {recipe_id}")
+                    print(f"警告：跳过无效的数量，菜谱ID: {recipe_id}")
+                    continue
+                
+                recipe = self.recipe_manager.get_recipe_by_id(recipe_id)
+                if not recipe or recipe['status'] != 'active':
+                    logger.error(f"找不到ID为 {recipe_id} 的在售菜谱")
+                    print(f"错误：找不到ID为 {recipe_id} 的在售菜谱")
+                    return None
+                
+                item_total = recipe['price'] * quantity
+                total_amount += item_total
+                valid_order_items.append({
+                    'recipe_id': recipe_id,
+                    'recipe_name': recipe['name'],
+                    'quantity': quantity,
+                    'unit_price': recipe['price'],
+                    'total_price': item_total
+                })
+                
+                if recipe.get('ingredients') and deduct_inventory:
+                    recipe_ingredients = self._parse_recipe_ingredients(recipe['ingredients'], quantity)
+                    all_ingredients.extend(recipe_ingredients)
+            
+            if total_amount <= 0:
+                logger.warning("订单金额必须大于0")
+                print("错误：订单金额必须大于0")
+                return None
+            
+            if user['balance'] < total_amount:
+                logger.warning(f"余额不足，用户ID: {user['id']}, 当前余额: {user['balance']}, 需要: {total_amount}")
+                print(f"错误：余额不足，当前余额: ¥{user['balance']:.2f}，需要: ¥{total_amount:.2f}")
+                return None
+            
+            if deduct_inventory and all_ingredients:
+                inventory_check = self._check_and_deduct_inventory(all_ingredients, operator_id)
+                if not inventory_check['success']:
+                    logger.error(f"库存检查失败: {inventory_check['message']}")
+                    print(f"错误：{inventory_check['message']}")
+                    return None
+                
+                logger.info(f"库存扣减成功，共扣减 {len(all_ingredients)} 项食材")
+            
+            transaction_id = self.db.create_transaction(
+                user_id=user['id'],
+                transaction_type='consume',
+                amount=total_amount,
+                payment_method='card',
+                operator_id=operator_id,
+                notes=f"刷卡消费，共 {len(valid_order_items)} 项"
+            )
+            
+            if not transaction_id:
+                logger.error("创建消费交易失败")
+                print("创建消费交易失败")
+                return None
+            
+            for item in valid_order_items:
+                query = """
+                    INSERT INTO order_items (transaction_id, recipe_id, quantity, unit_price, total_price)
+                    VALUES (?, ?, ?, ?, ?)
+                """
+                self.db.execute(query, (
+                    transaction_id,
+                    item['recipe_id'],
+                    item['quantity'],
+                    item['unit_price'],
+                    item['total_price']
+                ))
+            
+            if operator_id:
+                self.db.log_action(
+                    user_id=operator_id,
+                    action='consume',
+                    module='transaction_management',
+                    details=f"用户 {user['name']} 刷卡消费 ¥{total_amount:.2f}，订单项数: {len(valid_order_items)}"
+                )
+            
+            print("\n" + "="*60)
+            print("消费成功！")
+            print("="*60)
+            print(f"用户: {user['name']}")
+            print(f"卡号: {card_number}")
+            print(f"\n订单明细:")
+            for i, item in enumerate(valid_order_items, 1):
+                print(f"  {i}. {item['recipe_name']} x{item['quantity']} = ¥{item['total_price']:.2f}")
+            print(f"\n消费金额: ¥{total_amount:.2f}")
+            print(f"消费前余额: ¥{user['balance']:.2f}")
+            print(f"消费后余额: ¥{user['balance'] - total_amount:.2f}")
+            print("="*60)
+            
+            logger.info(f"刷卡消费成功，交易ID: {transaction_id}, 金额: {total_amount}")
+            return transaction_id
+            
+        except Exception as e:
+            logger.error(f"刷卡消费发生异常: {str(e)}", exc_info=True)
+            print(f"错误：刷卡消费失败 - {str(e)}")
             return None
+    
+    def _parse_recipe_ingredients(self, ingredients_data, quantity):
+        """
+        解析菜谱食材列表
         
-        # 检查余额是否足够
-        if user['balance'] < total_amount:
-            print(f"错误：余额不足，当前余额: ¥{user['balance']:.2f}，需要: ¥{total_amount:.2f}")
-            return None
+        参数:
+            ingredients_data: 食材数据（可以是列表或JSON字符串）
+            quantity: 菜品数量
         
-        # 创建消费交易
-        transaction_id = self.db.create_transaction(
-            user_id=user['id'],
-            transaction_type='consume',
-            amount=total_amount,
-            payment_method='card',
-            operator_id=operator_id,
-            notes=f"刷卡消费，共 {len(valid_order_items)} 项"
+        返回:
+            食材使用列表，格式为 [{'name': '食材名', 'quantity': 用量, 'unit': '单位'}, ...]
+        """
+        result = []
+        
+        if isinstance(ingredients_data, str):
+            try:
+                import json
+                ingredients_data = json.loads(ingredients_data)
+            except:
+                logger.warning(f"解析食材JSON失败: {ingredients_data}")
+                return result
+        
+        if not isinstance(ingredients_data, list):
+            return result
+        
+        for ing in ingredients_data:
+            if isinstance(ing, dict):
+                name = ing.get('name', '').strip()
+                if not name:
+                    continue
+                
+                amount_str = ing.get('amount', '')
+                unit = ing.get('unit', '')
+                
+                try:
+                    amount = float(amount_str) if amount_str else 0
+                except:
+                    amount = 0
+                
+                if amount > 0:
+                    total_amount = amount * quantity
+                    result.append({
+                        'name': name,
+                        'quantity': total_amount,
+                        'unit': unit
+                    })
+        
+        return result
+    
+    def _check_and_deduct_inventory(self, ingredients_list, operator_id=None):
+        """
+        检查并扣减库存
+        
+        参数:
+            ingredients_list: 食材列表，格式为 [{'name': '食材名', 'quantity': 用量, 'unit': '单位'}, ...]
+            operator_id: 操作人ID
+        
+        返回:
+            结果字典 {'success': bool, 'message': str}
+        """
+        if not ingredients_list:
+            return {'success': True, 'message': '没有需要扣减的食材'}
+        
+        from collections import defaultdict
+        merged_ingredients = defaultdict(float)
+        
+        for ing in ingredients_list:
+            name = ing['name'].strip()
+            if name:
+                merged_ingredients[name] += ing['quantity']
+        
+        usage_list = []
+        not_found = []
+        insufficient = []
+        
+        all_ingredients_in_db = self.db.query(
+            "SELECT id, name, current_stock, min_stock FROM ingredients WHERE status = 'active'"
         )
         
-        if not transaction_id:
-            print("创建消费交易失败")
-            return None
+        name_to_ingredient = {}
+        for ing in all_ingredients_in_db:
+            name_to_ingredient[ing['name'].lower()] = ing
         
-        # 记录订单明细
-        for item in valid_order_items:
-            query = """
-                INSERT INTO order_items (transaction_id, recipe_id, quantity, unit_price, total_price)
-                VALUES (?, ?, ?, ?, ?)
-            """
-            self.db.execute(query, (
-                transaction_id,
-                item['recipe_id'],
-                item['quantity'],
-                item['unit_price'],
-                item['total_price']
-            ))
+        for name, total_quantity in merged_ingredients.items():
+            name_lower = name.lower()
+            
+            if name_lower not in name_to_ingredient:
+                not_found.append(name)
+                logger.warning(f"食材 '{name}' 未在库存中找到，跳过扣减")
+                continue
+            
+            ing_data = name_to_ingredient[name_lower]
+            
+            if ing_data['current_stock'] < total_quantity:
+                insufficient.append(
+                    f"{name} (需要: {total_quantity}{ing_data.get('unit', '')}, 现有: {ing_data['current_stock']}{ing_data.get('unit', '')})"
+                )
+                continue
+            
+            usage_list.append({
+                'ingredient_id': ing_data['id'],
+                'quantity': total_quantity,
+                'notes': f"制作菜品消耗: {name}"
+            })
         
-        # 显示消费信息
-        print("\n" + "="*60)
-        print("消费成功！")
-        print("="*60)
-        print(f"用户: {user['name']}")
-        print(f"卡号: {card_number}")
-        print(f"\n订单明细:")
-        for i, item in enumerate(valid_order_items, 1):
-            print(f"  {i}. {item['recipe_name']} x{item['quantity']} = ¥{item['total_price']:.2f}")
-        print(f"\n消费金额: ¥{total_amount:.2f}")
-        print(f"消费前余额: ¥{user['balance']:.2f}")
-        print(f"消费后余额: ¥{user['balance'] - total_amount:.2f}")
-        print("="*60)
+        if insufficient:
+            return {
+                'success': False,
+                'message': f"库存不足: {', '.join(insufficient)}"
+            }
         
-        return transaction_id
+        if usage_list:
+            success = self.inventory_manager.use_ingredients(
+                ingredient_usage_list=usage_list,
+                operator_id=operator_id,
+                atomic=True
+            )
+            
+            if not success:
+                return {
+                    'success': False,
+                    'message': '库存扣减失败'
+                }
+        
+        message_parts = []
+        if usage_list:
+            message_parts.append(f"扣减 {len(usage_list)} 种食材")
+        if not_found:
+            message_parts.append(f"{len(not_found)} 种食材未找到（跳过）")
+        
+        return {
+            'success': True,
+            'message': ', '.join(message_parts) if message_parts else '库存处理完成'
+        }
 
     def get_user_transactions(self, user_id, transaction_type=None, start_date=None, end_date=None, limit=50):
         """
@@ -547,8 +720,13 @@ class TransactionManager:
 
     def close(self):
         """关闭数据库连接"""
-        self.db.close()
-        self.recipe_manager.close()
+        try:
+            self.db.close()
+            self.recipe_manager.close()
+            self.inventory_manager.close()
+            logger.info("TransactionManager 已关闭")
+        except Exception as e:
+            logger.error(f"关闭 TransactionManager 失败: {str(e)}")
 
 
 if __name__ == '__main__':

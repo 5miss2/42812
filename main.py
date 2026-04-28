@@ -11,22 +11,21 @@ from datetime import datetime
 from getpass import getpass
 
 # 导入各个模块
-from config import SYSTEM_CONFIG
-from database import initialize_database
+from config import SYSTEM_CONFIG, DATABASE_CONFIG
+from database import initialize_database, Database
 from recipe_manager import RecipeManager
 from purchase_manager import PurchaseManager
 from inventory_manager import InventoryManager
 from transaction_manager import TransactionManager
 from statistics_manager import StatisticsManager
 from hygiene_manager import HygieneManager
+from security import RolePermission, AuthSecurity
 
 
 class CanteenManagementSystem:
     def __init__(self):
-        # 初始化数据库
         initialize_database()
         
-        # 初始化各个管理器
         self.recipe_manager = RecipeManager()
         self.purchase_manager = PurchaseManager()
         self.inventory_manager = InventoryManager()
@@ -34,12 +33,80 @@ class CanteenManagementSystem:
         self.statistics_manager = StatisticsManager()
         self.hygiene_manager = HygieneManager()
         
-        # 当前登录用户
         self.current_user = None
         
-        # 系统信息
         self.system_name = SYSTEM_CONFIG['system_name']
         self.version = SYSTEM_CONFIG['version']
+        
+        self._menu_permissions = {
+            1: {'permission': 'recipe_view', 'manage_permission': 'recipe_manage', 'text': '菜谱管理'},
+            2: {'permission': 'purchase_view', 'manage_permission': 'purchase_manage', 'text': '食材采购管理'},
+            3: {'permission': 'inventory_view', 'manage_permission': 'inventory_manage', 'text': '库存管理'},
+            4: {'permission': 'transaction_manage', 'text': '交易管理（刷卡/充值）'},
+            5: {'permission': 'statistics_view', 'text': '统计分析'},
+            6: {'permission': 'hygiene_view', 'manage_permission': 'hygiene_manage', 'text': '卫生检查管理'},
+            8: {'permission': 'system_config', 'text': '系统管理'},
+            7: {'permission': None, 'text': '切换用户'},
+            0: {'permission': None, 'text': '退出系统'},
+        }
+
+    def has_permission(self, permission):
+        """
+        检查当前用户是否有指定权限
+        
+        参数:
+            permission: 权限名称
+        
+        返回:
+            有权限返回True，否则返回False
+        """
+        if not self.current_user:
+            return False
+        
+        if permission is None:
+            return True
+        
+        role = self.current_user.get('role')
+        return RolePermission.has_permission(role, permission)
+
+    def check_permission(self, permission):
+        """
+        检查权限并显示提示
+        
+        参数:
+            permission: 权限名称
+        
+        返回:
+            有权限返回True，否则返回False
+        """
+        if not self.has_permission(permission):
+            print("\n错误：权限不足，无法执行此操作！")
+            role_name = RolePermission.get_role_name(self.current_user.get('role', 'user')) if self.current_user else '未知'
+            print(f"当前角色: {role_name}，需要权限: {permission}")
+            self.pause()
+            return False
+        return True
+
+    def get_available_menu_items(self):
+        """
+        获取当前用户可用的菜单项
+        
+        返回:
+            可用的菜单项字典
+        """
+        available = {}
+        for key, item in self._menu_permissions.items():
+            permission = item.get('permission')
+            manage_permission = item.get('manage_permission')
+            
+            if permission is None:
+                available[key] = item
+            elif self.has_permission(permission):
+                available[key] = item
+            elif manage_permission and self.has_permission(manage_permission):
+                available[key] = item
+        
+        return available
 
     def clear_screen(self):
         """清屏"""
@@ -133,26 +200,44 @@ class CanteenManagementSystem:
         print("默认管理员账户: admin / admin123")
         print()
         
+        db = Database()
+        
         while True:
             username = self.get_input("请输入用户名")
+            
+            if AuthSecurity.is_user_locked(username):
+                remaining = AuthSecurity.get_remaining_lock_time(username)
+                print(f"错误：账户已被临时锁定，请 {remaining} 分钟后重试")
+                self.pause()
+                db.close()
+                return False
+            
             password = getpass("请输入密码: ")
             
-            # 验证用户
-            user = self.transaction_manager.get_user_by_username(username)
+            user = db.verify_user_password(username, password)
             
-            if user and user['password'] == password:
+            if user:
                 if user['status'] != 'active':
                     print("错误：账户已被冻结，请联系管理员！")
                     continue
                 
+                AuthSecurity.reset_login_attempts(username)
                 self.current_user = user
                 print(f"\n登录成功！欢迎 {user['name']}")
                 self.pause()
+                db.close()
                 return True
             else:
+                AuthSecurity.record_failed_login(username)
                 print("用户名或密码错误，请重新输入！")
+                
+                if AuthSecurity.is_user_locked(username):
+                    remaining = AuthSecurity.get_remaining_lock_time(username)
+                    print(f"由于多次登录失败，账户已被临时锁定 {remaining} 分钟")
+                
                 retry = self.get_choice("是否重试？", ["是", "否"], default="是")
                 if retry == "否":
+                    db.close()
                     return False
 
     def logout(self):
@@ -1172,43 +1257,308 @@ class CanteenManagementSystem:
         while True:
             self.print_header("主菜单")
             
-            # 检查库存预警
-            warnings = self.inventory_manager.check_inventory_warnings()
-            if warnings:
-                print(f"⚠️  当前有 {len(warnings)} 条库存预警，请及时处理！")
-                print()
+            # 检查库存预警（仅有权限的用户）
+            if self.has_permission('inventory_view'):
+                warnings = self.inventory_manager.check_inventory_warnings()
+                if warnings:
+                    print(f"⚠️  当前有 {len(warnings)} 条库存预警，请及时处理！")
+                    print()
             
-            print("1. 菜谱管理")
-            print("2. 食材采购管理")
-            print("3. 库存管理")
-            print("4. 交易管理（刷卡/充值）")
-            print("5. 统计分析")
-            print("6. 卫生检查管理")
-            print("7. 切换用户")
-            print("0. 退出系统")
+            # 获取可用菜单项
+            available_menu = self.get_available_menu_items()
+            
+            # 显示可用菜单项
+            menu_keys = sorted(available_menu.keys())
+            for key in menu_keys:
+                if key == 8:
+                    print()  # 系统管理前换行
+                print(f"{key}. {available_menu[key]['text']}")
+            
             print()
             
-            choice = self.get_number("请选择功能", min_value=0, max_value=7)
+            # 获取用户选择
+            while True:
+                choice = int(self.get_number("请选择功能", min_value=0, max_value=10))
+                
+                if choice not in available_menu:
+                    print("错误：无效的选择或权限不足！")
+                    continue
+                break
             
+            # 处理选择
             if choice == 0:
                 print("\n感谢使用食堂餐饮管理系统，再见！")
                 break
             elif choice == 1:
-                self.menu_recipe_management()
+                if self.check_permission('recipe_view'):
+                    self.menu_recipe_management()
             elif choice == 2:
-                self.menu_purchase_management()
+                if self.check_permission('purchase_view'):
+                    self.menu_purchase_management()
             elif choice == 3:
-                self.menu_inventory_management()
+                if self.check_permission('inventory_view'):
+                    self.menu_inventory_management()
             elif choice == 4:
-                self.menu_transaction_management()
+                if self.check_permission('transaction_manage'):
+                    self.menu_transaction_management()
             elif choice == 5:
-                self.menu_statistics()
+                if self.check_permission('statistics_view'):
+                    self.menu_statistics()
             elif choice == 6:
-                self.menu_hygiene_management()
+                if self.check_permission('hygiene_view'):
+                    self.menu_hygiene_management()
+            elif choice == 8:
+                if self.check_permission('system_config'):
+                    self.menu_system_management()
             elif choice == 7:
                 self.logout()
                 if not self.login():
                     break
+
+    def menu_system_management(self):
+        """系统管理菜单"""
+        while True:
+            self.print_header("系统管理")
+            
+            print("1. 查看系统日志")
+            print("2. 数据备份")
+            print("3. 数据恢复")
+            print("4. 修改当前用户密码")
+            print("0. 返回主菜单")
+            print()
+            
+            choice = int(self.get_number("请选择功能", min_value=0, max_value=4))
+            
+            if choice == 0:
+                break
+            elif choice == 1:
+                self.view_system_logs()
+            elif choice == 2:
+                self.backup_database()
+            elif choice == 3:
+                self.restore_database()
+            elif choice == 4:
+                self.change_password()
+
+    def view_system_logs(self):
+        """查看系统日志"""
+        self.print_header("系统日志")
+        
+        db = Database()
+        logs = db.get_system_logs(limit=50)
+        db.close()
+        
+        if not logs:
+            print("没有找到系统日志")
+            self.pause()
+            return
+        
+        print("\n" + "="*120)
+        print("系统日志列表")
+        print("="*120)
+        print(f"{'ID':<5} {'操作人':<10} {'操作':<20} {'模块':<20} {'状态':<8} {'时间':<25}")
+        print("-"*120)
+        
+        for log in logs:
+            user_name = log.get('user_name', '系统') if log.get('user_name') else '系统'
+            action = log.get('action', '-')
+            module = log.get('module', '-')
+            if len(action) > 18:
+                action = action[:18] + "..."
+            if len(module) > 18:
+                module = module[:18] + "..."
+            
+            status_text = "成功" if log.get('status') == 'success' else "失败"
+            
+            print(f"{log['id']:<5} {user_name:<10} {action:<20} {module:<20} {status_text:<8} {log.get('created_at', '-'):<25}")
+        
+        print("="*120)
+        self.pause()
+
+    def backup_database(self):
+        """数据备份"""
+        import shutil
+        import os
+        from datetime import datetime
+        
+        self.print_header("数据备份")
+        
+        db_path = DATABASE_CONFIG['database'] if 'DATABASE_CONFIG' in dir() else 'canteen.db'
+        
+        if not os.path.exists(db_path):
+            print(f"错误：找不到数据库文件: {db_path}")
+            self.pause()
+            return
+        
+        backup_dir = 'backups'
+        if not os.path.exists(backup_dir):
+            os.makedirs(backup_dir)
+        
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        backup_name = f"canteen_backup_{timestamp}.db"
+        backup_path = os.path.join(backup_dir, backup_name)
+        
+        try:
+            shutil.copy2(db_path, backup_path)
+            
+            db = Database()
+            db.log_action(
+                user_id=self.current_user['id'] if self.current_user else None,
+                action='database_backup',
+                module='system_management',
+                details=f"数据库备份: {backup_name}"
+            )
+            db.close()
+            
+            print(f"\n✓ 数据备份成功！")
+            print(f"  备份文件: {backup_path}")
+            print(f"  备份时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            
+        except Exception as e:
+            print(f"\n错误：数据备份失败 - {str(e)}")
+        
+        self.pause()
+
+    def restore_database(self):
+        """数据恢复"""
+        import shutil
+        import os
+        from datetime import datetime
+        
+        self.print_header("数据恢复")
+        
+        backup_dir = 'backups'
+        if not os.path.exists(backup_dir):
+            print(f"错误：找不到备份目录: {backup_dir}")
+            self.pause()
+            return
+        
+        backup_files = [f for f in os.listdir(backup_dir) if f.endswith('.db')]
+        if not backup_files:
+            print("没有找到备份文件")
+            self.pause()
+            return
+        
+        backup_files.sort(reverse=True)
+        
+        print("\n可用的备份文件:")
+        print("-"*60)
+        for i, f in enumerate(backup_files[:10], 1):
+            file_path = os.path.join(backup_dir, f)
+            stat = os.stat(file_path)
+            size_mb = stat.st_size / 1024 / 1024
+            print(f"{i}. {f} ({size_mb:.2f} MB)")
+        print("-"*60)
+        print("0. 取消")
+        
+        choice = int(self.get_number("请选择要恢复的备份文件", min_value=0, max_value=min(10, len(backup_files))))
+        
+        if choice == 0:
+            return
+        
+        selected_backup = backup_files[choice - 1]
+        backup_path = os.path.join(backup_dir, selected_backup)
+        
+        confirm = self.get_choice(
+            f"\n警告：恢复数据库将覆盖当前数据！\n确定要恢复备份 '{selected_backup}' 吗？",
+            ["取消", "确认恢复"],
+            default="1"
+        )
+        
+        if confirm == "取消":
+            return
+        
+        db_path = DATABASE_CONFIG['database'] if 'DATABASE_CONFIG' in dir() else 'canteen.db'
+        
+        try:
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            pre_restore_backup = os.path.join(backup_dir, f"pre_restore_{timestamp}.db")
+            shutil.copy2(db_path, pre_restore_backup)
+            
+            shutil.copy2(backup_path, db_path)
+            
+            db = Database()
+            db.log_action(
+                user_id=self.current_user['id'] if self.current_user else None,
+                action='database_restore',
+                module='system_management',
+                details=f"从备份恢复: {selected_backup}，恢复前备份: pre_restore_{timestamp}.db"
+            )
+            db.close()
+            
+            print(f"\n✓ 数据恢复成功！")
+            print(f"  恢复自: {selected_backup}")
+            print(f"  恢复前备份: pre_restore_{timestamp}.db")
+            print("\n提示：建议重新登录系统以确保数据同步。")
+            
+        except Exception as e:
+            print(f"\n错误：数据恢复失败 - {str(e)}")
+        
+        self.pause()
+
+    def change_password(self):
+        """修改当前用户密码"""
+        self.print_header("修改密码")
+        
+        if not self.current_user:
+            print("错误：请先登录！")
+            self.pause()
+            return
+        
+        from security import PasswordSecurity
+        from database import Database
+        
+        old_password = getpass("请输入当前密码: ")
+        
+        db = Database()
+        user = db.verify_user_password(self.current_user['username'], old_password)
+        
+        if not user:
+            print("错误：当前密码不正确！")
+            db.close()
+            self.pause()
+            return
+        
+        new_password = getpass("请输入新密码: ")
+        confirm_password = getpass("请再次输入新密码: ")
+        
+        if new_password != confirm_password:
+            print("错误：两次输入的新密码不一致！")
+            db.close()
+            self.pause()
+            return
+        
+        strength = PasswordSecurity.check_password_strength(new_password)
+        if strength['score'] < 3:
+            print(f"\n警告：密码强度较弱 ({strength['strength']})")
+            if strength['suggestions']:
+                print("建议：")
+                for s in strength['suggestions']:
+                    print(f"  - {s}")
+            
+            confirm = self.get_choice("确定要使用此密码吗？", ["否", "是"], default="1")
+            if confirm == "否":
+                db.close()
+                return
+        
+        success = db.update_user_password(self.current_user['id'], new_password)
+        db.close()
+        
+        if success:
+            print("\n✓ 密码修改成功！")
+            
+            db = Database()
+            db.log_action(
+                user_id=self.current_user['id'],
+                action='change_password',
+                module='user_management',
+                details="用户修改密码"
+            )
+            db.close()
+        else:
+            print("\n错误：密码修改失败！")
+        
+        self.pause()
 
     def run(self):
         """运行系统"""
